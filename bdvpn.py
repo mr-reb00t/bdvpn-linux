@@ -7,20 +7,28 @@ You need your own account, a Premium VPN subscription and a free device slot.
     bdvpn login              once: sign in and register this machine
     bdvpn list --country ES  locations
     bdvpn connect madrid     new WireGuard config, tunnel up
-    bdvpn connect madrid --kill-switch
+    bdvpn connect fastest    the location with the lowest latency
+    bdvpn connect madrid -k  with kill switch
     bdvpn status             tunnel and public IP
     bdvpn down               tunnel down
-    bdvpn get madrid         only write the .conf
+    bdvpn run madrid -- curl https://ipinfo.io/json
+                             only that program through the VPN
+    bdvpn autoconnect on madrid
+                             connect at boot and reconnect if it drops
 """
 
 import argparse
+import concurrent.futures
+import contextlib
 import difflib
 import getpass
+import glob
 import json
 import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -31,7 +39,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 PROG = os.path.basename(sys.argv[0])
 USER_AGENT = f"bdvpn-linux/{VERSION}"
 
@@ -47,6 +55,9 @@ VPN_API = "https://api.wlvpn.com/v3"
 # Identifies the Bitdefender brand, not a user. Same value in every install.
 VPN_API_KEY = "8195bb60a0904a75260657aeb1a6f568"
 VPN_API_VERSION = "3.5"
+
+RELEASE = "https://github.com/mr-reb00t/bdvpn-linux/releases/latest/download/bdvpn.py"
+INSTALLED = "/usr/local/bin/bdvpn"
 
 WG_DIR = "/etc/wireguard"
 SERVERS_TTL = 24 * 3600
@@ -77,6 +88,7 @@ SESSION = os.path.join(CONFIG_DIR, "session.json")
 TOKEN = os.path.join(CONFIG_DIR, "token.json")
 SERVERS = os.path.join(CONFIG_DIR, "servers.json")
 API_HOSTS = os.path.join(CONFIG_DIR, "api-hosts.json")
+LATENCY = os.path.join(CONFIG_DIR, "latency.json")
 
 
 def load_json(path):
@@ -107,6 +119,19 @@ def save_json(path, data):
         os.chown(CONFIG_DIR, *owner)
         os.chown(tmp, *owner)
     os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def locked():
+    """One change to the network at a time, across processes."""
+    import fcntl
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    fd = os.open(os.path.join(CONFIG_DIR, "lock"), os.O_RDONLY | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def session():
@@ -157,9 +182,16 @@ def rpc(service, method, params, source=None):
 
 
 BROWSERS = ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
-            "brave-browser", "microsoft-edge", "chrome", "msedge")
+            "brave-browser", "microsoft-edge", "chrome", "msedge", "firefox", "firefox-esr")
 # The trailing delimiter rejects a code that is still being written to the log.
-CODE_RE = re.compile(r"[?&]user_token=([\w-]+\.[\w-]+\.[\w-]+)(?=[&\"#\\])")
+CODE_RE = re.compile(r"[?&]user_token=([\w-]+\.[\w-]+\.[\w-]+)(?=[&\"#\\\s])")
+
+FIREFOX_PREFS = """user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("termsofuse.bypassNotification", true);
+"""
 
 
 def find_browser():
@@ -168,11 +200,26 @@ def find_browser():
             return shutil.which(name)
     for base in ("ProgramFiles", "ProgramFiles(x86)"):
         for rel in (r"Google\Chrome\Application\chrome.exe",
-                    r"Microsoft\Edge\Application\msedge.exe"):
+                    r"Microsoft\Edge\Application\msedge.exe",
+                    r"Mozilla Firefox\firefox.exe"):
             path = os.path.join(os.environ.get(base, ""), rel)
             if os.environ.get(base) and os.path.exists(path):
                 return path
     return None
+
+
+def browser_command(browser, profile):
+    """Command, extra environment and log files that will contain the code."""
+    log = os.path.join(profile, "net.log")
+    if "firefox" in os.path.basename(browser).lower():
+        with open(os.path.join(profile, "user.js"), "w", encoding="utf-8") as f:
+            f.write(FIREFOX_PREFS)
+        # Level 3 logs request lines and headers, not form contents.
+        return ([browser, "--no-remote", "--profile", profile, LOGIN_URL],
+                {"MOZ_LOG": "sync,nsHttp:3", "MOZ_LOG_FILE": log}, log + "*")
+    return ([browser, f"--user-data-dir={profile}", f"--log-net-log={log}",
+             "--no-first-run", "--no-default-browser-check", f"--app={LOGIN_URL}"],
+            {}, log)
 
 
 def code_from_browser():
@@ -185,34 +232,33 @@ def code_from_browser():
     browser = find_browser()
     display = os.name != "posix" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
     if not browser or not display:
-        raise Error("no Chromium-based browser with a display here.\n"
+        raise Error("no supported browser with a display here.\n"
                     "On a computer that has one:   python3 bdvpn.py login --print-code\n"
                     f"Then on this machine:         {PROG} login --code -")
 
     print("Sign in in the window that opens. It closes by itself.", file=sys.stderr)
-    profile = tempfile.mkdtemp(prefix="bdvpn-login-")
-    log = os.path.join(profile, "net.json")
-    proc = subprocess.Popen(
-        [browser, f"--user-data-dir={profile}", f"--log-net-log={log}",
-         "--no-first-run", "--no-default-browser-check", f"--app={LOGIN_URL}"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Not in /tmp nor hidden: snap browsers have their own /tmp and cannot
+    # read hidden files in the home directory.
+    profile = tempfile.mkdtemp(prefix="bdvpn-login-", dir=os.path.expanduser("~"))
+    command, env, logs = browser_command(browser, profile)
+    proc = subprocess.Popen(command, env={**os.environ, **env},
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        tail, pos = "", 0
+        state = {}  # log file -> (position, last characters)
         while True:
             closed = proc.poll() is not None
-            try:
+            for log in glob.glob(logs):
+                pos, tail = state.get(log, (0, ""))
                 with open(log, encoding="utf-8", errors="replace") as f:
                     f.seek(pos)
                     tail += f.read()
                     pos = f.tell()
-            except FileNotFoundError:
-                pass
-            found = CODE_RE.search(tail)
-            if found:
-                return found.group(1)
+                found = CODE_RE.search(tail)
+                if found:
+                    return found.group(1)
+                state[log] = pos, tail[-8192:]
             if closed:
                 raise Error("window closed before finishing the sign-in")
-            tail = tail[-8192:]
             time.sleep(0.5)
     finally:
         if proc.poll() is None:
@@ -323,20 +369,56 @@ def norm(text):
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
-def pick(location, refresh=False):
+def ping(address):
+    out = subprocess.run(["ping", "-n", "-c1", "-W1", address], capture_output=True,
+                         text=True, env={**os.environ, "LC_ALL": "C"}).stdout
+    found = re.search(r"time=([\d.]+)", out)
+    return float(found[1]) if found else None
+
+
+def cities_by_latency(everything, measure):
+    """Cities, nearest first. Without 'measure', the last known order."""
+    if measure:
+        if not shutil.which("ping"):
+            raise Error("'ping' not found. Install iputils-ping")
+        print("measuring latency...")
+        best = {}
+        for x in everything:  # sorted by load
+            best.setdefault(f"{x['country']}/{x['city']}", x["ip_address"])
+        with concurrent.futures.ThreadPoolExecutor(40) as pool:
+            times = dict(zip(best, pool.map(ping, best.values())))
+        times = {city: ms for city, ms in times.items() if ms is not None}
+        if times:
+            save_json(LATENCY, times)
+    else:
+        times = load_json(LATENCY)
+    if not times:
+        raise Error("no latency data. Run 'connect fastest' while disconnected")
+    return sorted(times, key=times.get)
+
+
+def pick(location, refresh=False, avoid=(), measure=True):
     """Least loaded server for a FQDN, airport code, city or country code."""
     q = norm(location)
     if not q:
         raise Error("empty location")
     everything = servers(refresh)
-    # Partial city last, or 'ES' would match Buenos Air-es before Spain.
-    for match in (lambda x: norm(x["name"]) == q,
-                  lambda x: norm(x["pop"]) == q,
-                  lambda x: norm(x["city"]) == q,
-                  lambda x: norm(x["country"]) == q,
-                  lambda x: q in norm(x["city"])):
-        found = next((x for x in everything if match(x)), None)
-        if found:
+    if q == "fastest":
+        rank = {city: i for i, city in enumerate(cities_by_latency(everything, measure))}
+        near = [x for x in everything if f"{x['country']}/{x['city']}" in rank]
+        searches = [sorted(near, key=lambda x: rank[f"{x['country']}/{x['city']}"])]
+    else:
+        # Partial city last, or 'ES' would match Buenos Air-es before Spain.
+        searches = ([x for x in everything if match(x)] for match in (
+            lambda x: norm(x["name"]) == q,
+            lambda x: norm(x["pop"]) == q,
+            lambda x: norm(x["city"]) == q,
+            lambda x: norm(x["country"]) == q,
+            lambda x: q in norm(x["city"])))
+    for matches in searches:
+        if matches:
+            # If everything failed recently, start over.
+            found = next((x for x in matches if x["name"] not in avoid), matches[0])
             print(f"{found['city']}, {found['country']}: {found['name']} "
                   f"(load {found.get('capacity', '?')}%)")
             return found
@@ -404,7 +486,7 @@ table inet {table} {{
     set api {{ type ipv4_addr; elements = {{ {api} }} }}
     chain allowed {{
         oifname {{ "lo", "{interface}" }} accept
-        ip daddr {endpoint} udp dport {port} accept
+        {endpoint}
         ip daddr @api tcp dport 443 accept
         {dns}
         ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 }} accept
@@ -436,10 +518,12 @@ def kill_switch_off():
     nft(f"delete table inet {KS_TABLE}\n")
 
 
+resolve = socket.getaddrinfo
+
+
 def pin_api_hosts(active):
     """Fix the API addresses, so they work while the kill switch blocks DNS."""
     names = [urllib.parse.urlsplit(u).hostname for u in (NIMBUS, VPN_API)]
-    resolve = socket.getaddrinfo
     known = load_json(API_HOSTS)
     for name in names:
         try:
@@ -463,15 +547,22 @@ def pin_api_hosts(active):
     return addresses
 
 
-def set_kill_switch(interface, config, addresses, dns):
-    endpoint = re.search(r"^Endpoint = (\d+(?:\.\d+){3}):(\d+)$", config, re.M)
-    if not endpoint:
-        raise Error("unexpected endpoint, cannot set the kill switch")
-    nft(KS_RULES.format(
-        table=KS_TABLE, interface=interface, api=", ".join(addresses),
-        endpoint=endpoint[1], port=endpoint[2],
+def kill_switch_rules(interface, addresses, dns, config=None):
+    """Without a config, only the API is reachable: enough to get one."""
+    allowed = ""
+    if config:
+        endpoint = re.search(r"^Endpoint = (\d+(?:\.\d+){3}):(\d+)$", config, re.M)
+        if not endpoint:
+            raise Error("unexpected endpoint, cannot set the kill switch")
+        allowed = f"ip daddr {endpoint[1]} udp dport {endpoint[2]} accept"
+    return KS_RULES.format(
+        table=KS_TABLE, interface=interface, api=", ".join(addresses), endpoint=allowed,
         # With the VPN's DNS in use, a resolver in the LAN would be a leak.
-        dns="meta l4proto { tcp, udp } th dport { 53, 853 } drop" if dns else ""))
+        dns="meta l4proto { tcp, udp } th dport { 53, 853 } drop" if dns else "")
+
+
+def has_resolvconf():
+    return bool(shutil.which("resolvconf", path=f"{os.environ.get('PATH', '')}:/usr/sbin:/sbin"))
 
 
 def interface_name(name):
@@ -561,14 +652,64 @@ def cmd_get(args):
     print(f"written: {path}")
 
 
+def exists(interface):
+    return os.path.exists(f"/sys/class/net/{interface}")
+
+
+def clean_leftovers(name):
+    """If something else removed the interface, wg-quick cannot undo its rules."""
+    tables = as_root("nft", "list", "tables", capture_output=True, text=True).stdout
+    if f"wg-quick-{name}\n" not in tables:
+        return
+    for family, version in (("ip", "-4"), ("ip6", "-6")):
+        as_root("nft", "delete", "table", family, f"wg-quick-{name}", capture_output=True)
+        # Another wg-quick tunnel may be using the same routing table.
+        if as_root("ip", version, "route", "show", "table", "51820",
+                   capture_output=True, text=True).stdout.strip():
+            continue
+        if as_root("ip", version, "rule", "del", "not", "from", "all", "fwmark", "51820",
+                   "table", "51820", capture_output=True).returncode == 0:
+            as_root("ip", version, "rule", "del", "table", "main",
+                    "suppress_prefixlength", "0", capture_output=True)
+    if has_resolvconf():
+        for prefix in ("", "tun."):  # Debian's resolvconf uses the prefix
+            as_root("resolvconf", "-d", prefix + name, "-f", capture_output=True)
+
+
+def handshake_age(interface):
+    """Seconds since the last handshake, or None."""
+    out = as_root("wg", "show", interface, "latest-handshakes",
+                  capture_output=True, text=True).stdout.split()
+    return time.time() - int(out[-1]) if out and out[-1] != "0" else None
+
+
 def cmd_connect(args):
     session()
+    stop_autoconnect()
+    with locked():
+        connect(args.location, args.interface, args.kill_switch, args.refresh)
+
+
+def connect(location, name, kill_switch, refresh=False, avoid=()):
+    if namespace_exists():
+        if namespace_pids():
+            raise Error("'bdvpn run' is in use. Close those programs first")
+        remove_namespace()
     was_on = kill_switch_on()
     # Changing location must not turn it off silently.
-    kill_switch = args.kill_switch or was_on
+    kill_switch = kill_switch or was_on
     addresses = pin_api_hosts(was_on) if kill_switch else []
+    # Latency measured through a tunnel, or blocked, would mean nothing.
+    server = pick(location, refresh, avoid, measure=not was_on and not exists(name))
     try:
-        bring_up(args, kill_switch, addresses)
+        bring_up(server, name, kill_switch, addresses)
+    except NoHandshake as e:
+        e.server = server["name"]
+        if was_on:
+            e.args = (f"{e}\n{KS_HINT}",)
+        elif kill_switch:
+            kill_switch_off()
+        raise
     except Error as e:
         if was_on:
             raise Error(f"{e}\n{KS_HINT}") from None
@@ -577,23 +718,26 @@ def cmd_connect(args):
         raise
 
 
-def bring_up(args, kill_switch, addresses):
-    server = pick(args.location, args.refresh)
-    name = args.interface
+class NoHandshake(Error):
+    server = None
 
+
+def bring_up(server, name, kill_switch, addresses):
     # Down first: the new config kills the current peer, so a request sent
     # through the tunnel would never get its answer.
-    if os.path.exists(f"/sys/class/net/{name}"):
+    if exists(name):
         as_root("wg-quick", "down", name)
+    else:
+        clean_leftovers(name)
 
     # wg-quick aborts if DNS is set and resolvconf is missing.
-    dns = bool(shutil.which("resolvconf", path=f"{os.environ.get('PATH', '')}:/usr/sbin:/sbin"))
+    dns = has_resolvconf()
     if not dns:
         print("note: 'resolvconf' not found, keeping the system DNS. "
               "To use the VPN's DNS install openresolv", file=sys.stderr)
     config = wireguard_config(server, dns)
     if kill_switch:
-        set_kill_switch(name, config, addresses, dns)
+        nft(kill_switch_rules(name, addresses, dns, config))
     path = f"{WG_DIR}/{name}.conf"
     # Through stdin: the private key never touches a command line or /tmp.
     if as_root("install", "-D", "-m600", "/dev/stdin", path, input=config.encode()).returncode:
@@ -601,39 +745,329 @@ def bring_up(args, kill_switch, addresses):
     if as_root("wg-quick", "up", name).returncode:
         raise Error("wg-quick failed")
 
-    for _ in range(20):
-        out = as_root("wg", "show", name, "latest-handshakes",
-                      capture_output=True, text=True).stdout.split()
-        if out and out[-1] != "0":
-            print("connected" + (", kill switch on" if kill_switch else ""))
-            return
-        time.sleep(0.5)
+    if wait_handshake(name):
+        print("connected" + (", kill switch on" if kill_switch else ""))
+        return
     as_root("wg-quick", "down", name)
-    raise Error("no handshake after 10 s, tunnel removed. Try another location")
+    raise NoHandshake("no handshake after 10 s, tunnel removed. Try another location")
+
+
+def wait_handshake(interface):
+    for _ in range(20):
+        if handshake_age(interface) is not None:
+            return True
+        time.sleep(0.5)
+    return False
 
 
 def cmd_down(args):
-    blocked = kill_switch_on()
-    # The tunnel may be gone already with the kill switch still blocking.
-    if os.path.exists(f"/sys/class/net/{args.interface}"):
-        if as_root("wg-quick", "down", args.interface).returncode:
-            raise Error("wg-quick failed")
-    elif not blocked:
-        raise Error("not connected")
-    if blocked:
-        kill_switch_off()
-        print("kill switch off")
+    stopped = stop_autoconnect()
+    with locked():
+        blocked = kill_switch_on()
+        # The tunnel may be gone already with the kill switch still blocking.
+        if exists(args.interface):
+            if as_root("wg-quick", "down", args.interface).returncode:
+                raise Error("wg-quick failed")
+        else:
+            clean_leftovers(args.interface)
+            if not blocked and not stopped:
+                raise Error("not connected")
+        if blocked:
+            kill_switch_off()
+            print("kill switch off")
 
 
 def cmd_status(args):
     as_root("wg", "show")
     print(f"\nkill switch: {'on' if kill_switch_on() else 'off'}")
+    unit = load_text(f"{UNITS}/{AUTO}")
+    if unit:
+        location = re.search(r" watch (\w+)", unit)[1]
+        state = "running" if autoconnect_running() else "stopped until next boot"
+        print(f"autoconnect: {location}, {state}")
     try:
         ip = http("https://ipinfo.io/json")
         print(f"public IP: {ip.get('ip')}  {ip.get('city')}, {ip.get('country')} ({ip.get('org')})")
     except (OSError, ValueError) as e:
         print(f"cannot check the public IP: {e}")
 
+
+# --- one program through the VPN -------------------------------------------
+
+NS = "bdvpn"
+NS_IF = "bdvpn-ns"
+
+
+def namespace_exists():
+    return os.path.exists(f"/run/netns/{NS}")
+
+
+def namespace_pids():
+    return as_root("ip", "netns", "pids", NS, capture_output=True, text=True).stdout.split()
+
+
+def remove_namespace():
+    as_root("ip", "netns", "del", NS, capture_output=True)
+    as_root("ip", "link", "del", NS_IF, capture_output=True)
+    as_root("rm", "-rf", f"/etc/netns/{NS}")
+
+
+def create_namespace(server):
+    config = wireguard_config(server)
+    address = re.search(r"^Address = (.+)$", config, re.M)[1]
+    dns = re.search(r"^DNS = (.+)$", config, re.M)
+    peer = re.sub(r"^(Address|DNS) = .*\n", "", config, flags=re.M)
+    # nss-resolve would ask the system resolver, outside the namespace.
+    nss = re.sub(r"^hosts:.*$", "hosts: files dns", load_text("/etc/nsswitch.conf"), flags=re.M)
+    try:
+        # Created outside and moved in: the encrypted UDP leaves through the
+        # normal network, and inside there is no route but the tunnel.
+        run_all(("ip", "netns", "add", NS),
+                ("ip", "link", "add", NS_IF, "type", "wireguard"))
+        if as_root("wg", "setconf", NS_IF, "/dev/stdin", input=peer.encode()).returncode:
+            raise Error("wg setconf failed")
+        run_all(("ip", "link", "set", NS_IF, "netns", NS),
+                ("ip", "-n", NS, "addr", "add", address, "dev", NS_IF),
+                ("ip", "-n", NS, "link", "set", "lo", "up"),
+                ("ip", "-n", NS, "link", "set", NS_IF, "mtu", "1420", "up"),
+                ("ip", "-n", NS, "route", "add", "default", "dev", NS_IF),
+                ("mkdir", "-p", f"/etc/netns/{NS}"))
+        resolv = "".join(f"nameserver {x.strip()}\n" for x in dns[1].split(",")) if dns else ""
+        for name, text in (("resolv.conf", resolv), ("nsswitch.conf", nss)):
+            if text:
+                as_root("install", "-m644", "/dev/stdin", f"/etc/netns/{NS}/{name}",
+                        input=text.encode())
+        for _ in range(20):
+            out = as_root("ip", "netns", "exec", NS, "wg", "show", NS_IF, "latest-handshakes",
+                          capture_output=True, text=True).stdout.split()
+            if out and out[-1] != "0":
+                return
+            time.sleep(0.5)
+        raise Error("no handshake after 10 s. Try another location")
+    except Error:
+        remove_namespace()
+        raise
+
+
+def cmd_run(args):
+    command = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
+    if not command:
+        raise Error(f"missing program. Example:  {PROG} run madrid -- firefox")
+    session()
+    # The environment goes in a private file: sudo drops it, and on the
+    # command line everybody could read it.
+    fd, request = tempfile.mkstemp(prefix="run-", dir=CONFIG_DIR)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"argv": command, "env": dict(os.environ), "location": args.location,
+                   "uid": os.getuid(), "gid": os.getgid()}, f)
+    signal.signal(signal.SIGINT, lambda *_: None)  # Ctrl+C is for the program
+    try:
+        sys.exit(as_root(sys.executable, os.path.abspath(__file__), "_run", request).returncode)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(request)
+
+
+def cmd_run_root(args):
+    """Root side of 'run': a single process, so sudo asks only once."""
+    location = norm(load_json(args.request)["location"])
+    marker = os.path.join(CONFIG_DIR, "run.json")
+    signal.signal(signal.SIGINT, lambda *_: None)
+    with locked():
+        # One tunnel per machine: a second one would kill the first.
+        if kill_switch_on() or exists("bdvpn"):
+            raise Error(f"already connected: everything uses the VPN. First:  {PROG} down")
+        if namespace_exists() and not namespace_pids():
+            remove_namespace()
+        if not namespace_exists():
+            create_namespace(pick(location))
+            save_json(marker, {"location": location})
+        elif load_json(marker).get("location") != location:
+            raise Error(f"'run' is already in use with '{load_json(marker).get('location')}'")
+        child = subprocess.Popen(["ip", "netns", "exec", NS, sys.executable,
+                                  os.path.abspath(__file__), "_exec", args.request])
+        # Hold the lock until the program is inside, or another 'run' that
+        # finishes now would find the namespace empty and remove it.
+        while child.poll() is None and str(child.pid) not in namespace_pids():
+            time.sleep(0.05)
+    code = child.wait()
+    with locked():
+        if namespace_exists() and not namespace_pids():
+            remove_namespace()
+    sys.exit(code if code >= 0 else 128 - code)
+
+
+def cmd_exec(args):
+    """Inside the namespace: become the user again and run the program."""
+    import pwd
+    request = load_json(args.request)
+    os.unlink(args.request)
+    uid, gid = request["uid"], request["gid"]
+    os.initgroups(pwd.getpwuid(uid).pw_name, gid)
+    os.setgid(gid)
+    os.setuid(uid)
+    try:
+        os.execvpe(request["argv"][0], request["argv"], request["env"])
+    except OSError as e:
+        print(f"error: {request['argv'][0]}: {e.strerror}", file=sys.stderr)
+        sys.exit(127)
+
+
+# --- start at boot and reconnect -------------------------------------------
+
+AUTO = "bdvpn-autoconnect.service"
+BLOCK = "bdvpn-killswitch.service"
+
+# SUDO_* tell the client whose session to use, as when run with sudo.
+AUTO_UNIT = """[Unit]
+Description=bdvpn: connect and reconnect
+Wants=network-online.target
+After=network-online.target nftables.service
+
+[Service]
+Environment=SUDO_USER={user} SUDO_UID={uid} SUDO_GID={gid}
+ExecStart={exe} watch {location}{flag}
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+# Like a firewall: in place before the network comes up.
+BLOCK_UNIT = """[Unit]
+Description=bdvpn: kill switch at boot
+DefaultDependencies=no
+RequiresMountsFor={config}
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+After=nftables.service
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=SUDO_USER={user} SUDO_UID={uid} SUDO_GID={gid}
+ExecStart={exe} block
+
+[Install]
+WantedBy=sysinit.target
+"""
+
+CHECK_EVERY = 15
+# WireGuard renews the handshake every 2 minutes; at 3 the tunnel is dead.
+DEAD_AFTER = 180
+
+
+def load_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def autoconnect_running():
+    # 'activating' while systemd waits to restart it after a failure.
+    return has_systemd() and subprocess.run(
+        ["systemctl", "is-active", AUTO], capture_output=True,
+        text=True).stdout.strip() in ("active", "activating")
+
+
+def stop_autoconnect():
+    if not autoconnect_running():
+        return False
+    run_all(("systemctl", "stop", AUTO))
+    print("autoconnect stopped until next boot")
+    return True
+
+
+def cmd_autoconnect(args):
+    if not has_systemd():
+        raise Error("autoconnect needs systemd")
+    if args.mode == "off":
+        run_all(*autoconnect_removal())
+        print(f"autoconnect off. The tunnel, if any, stays. To close it:  {PROG} down")
+        return
+    if not args.location:
+        raise Error(f"missing location. Example:  {PROG} autoconnect on madrid")
+    if not os.path.exists(INSTALLED):
+        raise Error(f"install it first:  {PROG} install")
+    session()
+    # Checks the location and, for 'fastest', leaves the order measured.
+    pick(args.location, measure=not kill_switch_on() and not exists("bdvpn"))
+    if args.kill_switch:
+        pin_api_hosts(False)
+    values = {"user": os.environ.get("SUDO_USER") or getpass.getuser(),
+              "uid": os.environ.get("SUDO_UID") or os.getuid(),
+              "gid": os.environ.get("SUDO_GID") or os.getgid(),
+              "exe": INSTALLED, "config": CONFIG_DIR, "location": norm(args.location),
+              "flag": " --kill-switch" if args.kill_switch else ""}
+    run_all(*autoconnect_removal())
+    units = {AUTO: AUTO_UNIT}
+    if args.kill_switch:
+        units[BLOCK] = BLOCK_UNIT
+    for name, text in units.items():
+        if as_root("install", "-m644", "/dev/stdin", f"{UNITS}/{name}",
+                   input=text.format(**values).encode()).returncode:
+            raise Error(f"cannot write {name}")
+    run_all(("systemctl", "daemon-reload"), ("systemctl", "enable", *units),
+            ("systemctl", "start", AUTO))
+    print(f"autoconnect on. Log:  sudo journalctl -u {AUTO}")
+
+
+def autoconnect_removal():
+    present = [u for u in (AUTO, BLOCK) if os.path.exists(f"{UNITS}/{u}")]
+    if not present:
+        return []
+    return [("systemctl", "disable", "--now", *present),
+            ("rm", "-f", *(f"{UNITS}/{u}" for u in present)),
+            ("systemctl", "daemon-reload")]
+
+
+def cmd_block(args):
+    """Kill switch without a tunnel yet. Leaves an existing one alone."""
+    if kill_switch_on():
+        return
+    addresses = sorted({ip for ips in load_json(API_HOSTS).values() for ip in ips})
+    if not addresses:
+        raise Error("no known API addresses")
+    nft(kill_switch_rules("bdvpn", addresses, has_resolvconf()))
+
+
+def cmd_watch(args):
+    session()
+    if args.kill_switch:
+        pin_api_hosts(kill_switch_on())
+        cmd_block(args)
+    failed, wait, fresh, pinned = set(), 5, True, time.time()
+    while True:
+        age = None if fresh or not exists("bdvpn") else handshake_age("bdvpn")
+        if age is None or age > DEAD_AFTER:
+            if not fresh:
+                print("tunnel down, reconnecting")
+            try:
+                with locked():
+                    connect(args.location, "bdvpn", args.kill_switch, avoid=failed)
+            except Error as e:
+                # Another server next time. Forget them all now and then.
+                failed = set() if len(failed) > 10 else failed
+                if isinstance(e, NoHandshake):
+                    failed.add(e.server)
+                print(f"{e}\nretrying in {wait} s")
+                time.sleep(wait)
+                wait = min(wait * 2, 300)
+                continue
+            failed, wait, fresh = set(), 5, False
+        elif args.kill_switch and time.time() - pinned > 3600:
+            # Keep the addresses current for the next time DNS is blocked.
+            with contextlib.suppress(Error):
+                pin_api_hosts(True)
+            pinned = time.time()
+        time.sleep(CHECK_EVERY)
+
+
+# --- install and update ----------------------------------------------------
 
 SERVICE = """[Unit]
 Description=bdvpn: daily session keepalive
@@ -644,7 +1078,7 @@ ConditionPathExists={session}
 [Service]
 Type=oneshot
 User={user}
-ExecStart=/usr/local/bin/bdvpn keepalive
+ExecStart={exe} keepalive
 """
 
 TIMER = """[Unit]
@@ -674,14 +1108,15 @@ def has_systemd():
 
 
 def cmd_install(args):
-    run_all(("install", "-D", "-m755", os.path.abspath(__file__), "/usr/local/bin/bdvpn"))
+    run_all(("install", "-D", "-m755", os.path.abspath(__file__), INSTALLED))
     if not has_systemd():
-        print("installed: /usr/local/bin/bdvpn\n"
+        print(f"installed: {INSTALLED}\n"
               "no systemd here: run 'bdvpn keepalive' daily from cron")
         return
     user = os.environ.get("SUDO_USER") or getpass.getuser()
     with tempfile.TemporaryDirectory() as d:
-        for name, text in (("service", SERVICE.format(user=user, session=SESSION)),
+        for name, text in (("service", SERVICE.format(user=user, session=SESSION,
+                                                      exe=INSTALLED)),
                            ("timer", TIMER)):
             with open(f"{d}/bdvpn-keepalive.{name}", "w", encoding="utf-8") as f:
                 f.write(text)
@@ -689,16 +1124,42 @@ def cmd_install(args):
                  f"{d}/bdvpn-keepalive.timer", UNITS),
                 ("systemctl", "daemon-reload"),
                 ("systemctl", "enable", "--now", "bdvpn-keepalive.timer"))
-    print("installed: /usr/local/bin/bdvpn and bdvpn-keepalive.timer")
+    print(f"installed: {INSTALLED} and bdvpn-keepalive.timer")
+
+
+def cmd_update(args):
+    try:
+        req = urllib.request.Request(RELEASE, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=40) as r:
+            source = r.read().decode()
+    except OSError as e:
+        raise Error(f"cannot download the update: {e}") from None
+    found = re.search(r'^VERSION = "(\d+)\.(\d+)\.(\d+)"$', source, re.M)
+    if not found:
+        raise Error("the download is not a valid release")
+    if tuple(map(int, found.groups())) <= tuple(map(int, VERSION.split("."))):
+        print(f"already up to date ({VERSION})")
+        return
+    compile(source, "bdvpn.py", "exec")
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "bdvpn.py")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(source)
+        if subprocess.run([sys.executable, path, "install"]).returncode:
+            raise Error("the update failed")
+    if autoconnect_running():
+        run_all(("systemctl", "restart", AUTO))
+    print(f"updated: {VERSION} -> {'.'.join(found.groups())}")
 
 
 def cmd_uninstall(args):
+    run_all(*autoconnect_removal())
     if has_systemd() and os.path.exists(f"{UNITS}/bdvpn-keepalive.timer"):
         run_all(("systemctl", "disable", "--now", "bdvpn-keepalive.timer"),
                 ("rm", "-f", f"{UNITS}/bdvpn-keepalive.service",
                  f"{UNITS}/bdvpn-keepalive.timer"),
                 ("systemctl", "daemon-reload"))
-    run_all(("rm", "-f", "/usr/local/bin/bdvpn"))
+    run_all(("rm", "-f", INSTALLED))
     print(f"removed. Your session is still in {CONFIG_DIR}")
 
 
@@ -740,12 +1201,36 @@ def main():
     c.add_argument("-o", "--output")
     c.set_defaults(run=cmd_get)
 
+    c = sub.add_parser("run", help="run one program through the VPN, nothing else")
+    c.add_argument("location")
+    c.add_argument("cmd", nargs=argparse.REMAINDER, metavar="-- program [arguments]")
+    c.set_defaults(run=cmd_run)
+
+    c = sub.add_parser("autoconnect", help="connect at boot and reconnect if it drops")
+    c.add_argument("mode", choices=("on", "off"))
+    c.add_argument("location", nargs="?")
+    c.add_argument("-k", "--kill-switch", action="store_true",
+                   help="also block traffic from boot until connected")
+    c.set_defaults(run=cmd_autoconnect)
+
+    # Used by the services and by 'run'; without help text they stay unlisted.
+    c = sub.add_parser("watch")
+    c.add_argument("location")
+    c.add_argument("--kill-switch", action="store_true")
+    c.set_defaults(run=cmd_watch)
+    sub.add_parser("block").set_defaults(run=cmd_block)
+    for name, run in (("_run", cmd_run_root), ("_exec", cmd_exec)):
+        c = sub.add_parser(name)
+        c.add_argument("request")
+        c.set_defaults(run=run)
+
     for name, run, text in (
             ("status", cmd_status, "tunnel and public IP"),
             ("account", cmd_account, "subscription and device slots"),
             ("logout", cmd_logout, "sign this machine out"),
             ("keepalive", cmd_keepalive, "mark the session as in use"),
             ("install", cmd_install, "install to /usr/local/bin with a daily keepalive"),
+            ("update", cmd_update, "install the latest release"),
             ("uninstall", cmd_uninstall, "undo install")):
         sub.add_parser(name, help=text).set_defaults(run=run)
 

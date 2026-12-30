@@ -1,0 +1,48 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.8", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables shellcheck
+      - run: shellcheck install.sh
+      # As root, so that nft can check the kill switch rules.
+      - run: sudo "$(which python)" -m unittest discover -v tests
+
+  install:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:12", prepare: "apt-get update -qq && apt-get install -y -qq curl" }
+          - { image: "ubuntu:24.04", prepare: "apt-get update -qq && apt-get install -y -qq curl" }
+          - { image: "fedora:latest", prepare: "true" }
+          - { image: "archlinux:latest", prepare: "pacman -Sy" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: One-line installer
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -e BDVPN_URL=file:///src/bdvpn.py ${{ matrix.image }} sh -ec '
+            ${{ matrix.prepare }}
+            sh /src/install.sh
+            bdvpn --version
+            bdvpn connect madrid 2>&1 | grep "not registered"
+            bdvpn uninstall
+            ! command -v bdvpn'

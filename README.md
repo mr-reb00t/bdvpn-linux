@@ -17,39 +17,41 @@ of your devices, and connects through WireGuard.
 - **A free device slot.** Your Linux machine counts as one more device. If they are all
   in use, remove one at [central.bitdefender.com/devices](https://central.bitdefender.com/devices).
 - Linux with Python 3.8+ and `wireguard-tools`. The installer adds them.
-- Chromium, Chrome, Brave or Edge to sign in. It can be
+- Chromium, Chrome, Brave, Edge or Firefox to sign in. It can be
   [on another computer](#server-without-a-screen).
 
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mr-reb00t/bdvpn-linux/main/install.sh | sh
+curl -fsSL https://github.com/mr-reb00t/bdvpn-linux/releases/latest/download/install.sh | sh
 ```
 
 It installs the missing packages, `/usr/local/bin/bdvpn` and a daily systemd timer. It
 uses `sudo` for that. To read it first:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/mr-reb00t/bdvpn-linux/main/install.sh
+curl -fsSLO https://github.com/mr-reb00t/bdvpn-linux/releases/latest/download/install.sh
 less install.sh
 sh install.sh
 ```
 
 The client is one Python file with no pip dependencies, so you can also download
-`bdvpn.py` and run it as it is.
+`bdvpn.py` from the [releases](https://github.com/mr-reb00t/bdvpn-linux/releases) and run
+it as it is. To update: `bdvpn update`.
 
 ## Use
 
 ```bash
 bdvpn login               # once
 bdvpn list --country ES   # locations
-bdvpn connect madrid      # also: ES, mad, or an exact server name
+bdvpn connect madrid      # also: ES, mad, an exact server name, or fastest
 bdvpn status
 bdvpn down
 ```
 
 `connect` picks the least loaded server and always asks for a new configuration. To
-change location, run it again.
+change location, run it again. `fastest` picks the city with the lowest latency from
+where you are; while connected it uses the last measurement.
 
 | Command | What it does |
 |---|---|
@@ -58,11 +60,43 @@ change location, run it again.
 | `connect <location> [--kill-switch]` | new configuration, tunnel up |
 | `down` | tunnel and kill switch down |
 | `status` | tunnel, kill switch and public IP |
+| `run <location> -- <program>` | only that program through the VPN |
+| `autoconnect on <location> [--kill-switch]`, `off` | connect at boot and reconnect |
 | `get <location> [-o file]` | write the WireGuard `.conf` without connecting |
 | `account` | subscription and device slots |
 | `logout` | sign this machine out |
 | `keepalive` | mark the session as in use; the timer runs it daily |
-| `install`, `uninstall` | command and timer |
+| `install`, `update`, `uninstall` | command and services |
+
+### One program through the VPN
+
+```bash
+bdvpn run madrid -- curl https://ipinfo.io/json
+bdvpn run madrid -- firefox
+```
+
+The rest of the machine keeps its normal connection, so it is the safe choice on a remote
+server. The program has no other way out: if the VPN drops, it is left without network. It
+uses the VPN's DNS and does not see your local network.
+
+- **Close the browser first.** If it is already open, the new window belongs to the old
+  process, which is **outside** the VPN.
+- Several programs can run at once in the same location, but not together with `connect`.
+- Snap and Flatpak programs have not been tested.
+
+### Connect at boot
+
+```bash
+bdvpn autoconnect on madrid --kill-switch
+bdvpn autoconnect off
+```
+
+It needs systemd. It connects at boot and, if the tunnel fails, reconnects and tries other
+servers in the same location. A server that goes silent takes about 4 minutes to detect.
+With `--kill-switch`, traffic is blocked from boot until it connects.
+
+`connect` and `down` stop it until the next boot. `off` leaves the current tunnel and kill
+switch as they are; `bdvpn down` removes them.
 
 ### Kill switch
 
@@ -81,8 +115,8 @@ What is still allowed outside the tunnel:
   tunnel drops.
 - **The addresses of Bitdefender's API**, port 443 only, so that it can reconnect.
 
-It does not survive a reboot, and reloading the `nftables` service can remove it. After
-either, run `connect` again.
+On its own it does not survive a reboot; [`autoconnect`](#connect-at-boot) solves that.
+Reloading the `nftables` service can remove it: run `connect` again.
 
 ## How signing in works
 
@@ -126,7 +160,7 @@ The code works once and gives access to your account. Treat it as a password.
 ## Good to know
 
 - **`connect` sends all the machine's traffic through the VPN.** On a remote server that
-  can cut your access. The local network stays reachable.
+  can cut your access: use `run` there. The local network stays reachable.
 - **The kill switch is optional.** Without it, traffic goes out normally if the tunnel is
   removed.
 - **IPv6** is blocked while connected, because the VPN only carries IPv4.
@@ -139,6 +173,9 @@ The code works once and gives access to your account. Treat it as a password.
 
 Tested on Debian 12, Ubuntu 24.04 and Kali. On Fedora and Arch only the installation and
 the queries were tested, not the tunnel.
+
+Before opening an issue, read [SECURITY.md](SECURITY.md): some of this program's files and
+output give access to your account.
 
 ## Before you use it
 

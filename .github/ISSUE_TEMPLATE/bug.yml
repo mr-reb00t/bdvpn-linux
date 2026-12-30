@@ -1,0 +1,31 @@
+name: Bug report
+description: Something does not work
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not paste** sign-in codes, `.conf` files or anything from `~/.config/bdvpn/`:
+        they give access to your account. Remove your public IP too if you prefer.
+        This is an unofficial client. Bitdefender does not support it.
+  - type: input
+    id: version
+    attributes:
+      label: Version and distribution
+      placeholder: "bdvpn --version, and for example Debian 12"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you ran and what happened
+      description: The command and its complete output.
+      render: text
+    validations:
+      required: true
+  - type: checkboxes
+    id: secrets
+    attributes:
+      label: Before sending
+      options:
+        - label: I have checked that there are no codes, sessions or keys in this report
+          required: true

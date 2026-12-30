@@ -1,9 +1,9 @@
 #!/bin/sh
 # Installer for bdvpn, an unofficial Linux client for Bitdefender Premium VPN.
-#   curl -fsSL https://raw.githubusercontent.com/mr-reb00t/bdvpn-linux/main/install.sh | sh
+#   curl -fsSL https://github.com/mr-reb00t/bdvpn-linux/releases/latest/download/install.sh | sh
 set -eu
 
-URL="${BDVPN_URL:-https://raw.githubusercontent.com/mr-reb00t/bdvpn-linux/main/bdvpn.py}"
+URL="${BDVPN_URL:-https://github.com/mr-reb00t/bdvpn-linux/releases/latest/download/bdvpn.py}"
 
 die() { echo "error: $*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }

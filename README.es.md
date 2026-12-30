@@ -17,39 +17,41 @@ más y se conecta por WireGuard.
 - **Una plaza de dispositivo libre.** Tu Linux cuenta como un equipo más. Si están todas
   ocupadas, borra uno en [central.bitdefender.com/devices](https://central.bitdefender.com/devices).
 - Linux con Python 3.8+ y `wireguard-tools`. El instalador los añade.
-- Chromium, Chrome, Brave o Edge para el login. Puede estar
+- Chromium, Chrome, Brave, Edge o Firefox para el login. Puede estar
   [en otro ordenador](#servidor-sin-pantalla).
 
 ## Instalación
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mr-reb00t/bdvpn-linux/main/install.sh | sh
+curl -fsSL https://github.com/mr-reb00t/bdvpn-linux/releases/latest/download/install.sh | sh
 ```
 
 Instala los paquetes que falten, `/usr/local/bin/bdvpn` y un temporizador diario de
 systemd. Para eso usa `sudo`. Si prefieres leerlo antes:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/mr-reb00t/bdvpn-linux/main/install.sh
+curl -fsSLO https://github.com/mr-reb00t/bdvpn-linux/releases/latest/download/install.sh
 less install.sh
 sh install.sh
 ```
 
 El cliente es un único fichero de Python sin dependencias de pip: también puedes
-descargar `bdvpn.py` y ejecutarlo tal cual.
+descargar `bdvpn.py` de las [versiones publicadas](https://github.com/mr-reb00t/bdvpn-linux/releases)
+y ejecutarlo tal cual. Para actualizar: `bdvpn update`.
 
 ## Uso
 
 ```bash
 bdvpn login               # una vez
 bdvpn list --country ES   # ubicaciones
-bdvpn connect madrid      # también: ES, mad, o el nombre exacto de un servidor
+bdvpn connect madrid      # también: ES, mad, el nombre de un servidor, o fastest
 bdvpn status
 bdvpn down
 ```
 
 `connect` elige el servidor menos cargado y siempre pide una configuración nueva. Para
-cambiar de ubicación, ejecútalo otra vez. Las ciudades van en inglés.
+cambiar de ubicación, ejecútalo otra vez. Las ciudades van en inglés. `fastest` elige la
+ciudad con menor latencia desde donde estás; si ya estás conectado, usa la última medición.
 
 | Orden | Qué hace |
 |---|---|
@@ -58,11 +60,44 @@ cambiar de ubicación, ejecútalo otra vez. Las ciudades van en inglés.
 | `connect <ubicación> [--kill-switch]` | configuración nueva y túnel arriba |
 | `down` | baja el túnel y el kill switch |
 | `status` | túnel, kill switch e IP pública |
+| `run <ubicación> -- <programa>` | sólo ese programa por la VPN |
+| `autoconnect on <ubicación> [--kill-switch]`, `off` | conecta al arrancar y reconecta |
 | `get <ubicación> [-o fichero]` | escribe el `.conf` de WireGuard sin conectar |
 | `account` | suscripción y plazas |
 | `logout` | cierra la sesión de este equipo |
 | `keepalive` | marca la sesión como en uso; el temporizador lo lanza a diario |
-| `install`, `uninstall` | comando y temporizador |
+| `install`, `update`, `uninstall` | comando y servicios |
+
+### Un solo programa por la VPN
+
+```bash
+bdvpn run madrid -- curl https://ipinfo.io/json
+bdvpn run madrid -- firefox
+```
+
+El resto del equipo mantiene su conexión normal, así que es la opción segura en un
+servidor remoto. El programa no tiene otra salida: si la VPN cae, se queda sin red. Usa el
+DNS de la VPN y no ve tu red local.
+
+- **Cierra antes el navegador.** Si ya está abierto, la ventana nueva pertenece al proceso
+  antiguo, que está **fuera** de la VPN.
+- Puedes lanzar varios programas a la vez en la misma ubicación, pero no junto a `connect`.
+- No se ha probado con programas Snap ni Flatpak.
+
+### Conectar al arrancar
+
+```bash
+bdvpn autoconnect on madrid --kill-switch
+bdvpn autoconnect off
+```
+
+Necesita systemd. Conecta al arrancar y, si el túnel falla, reconecta y prueba otros
+servidores de la misma ubicación. Un servidor que deja de responder tarda unos 4 minutos
+en detectarse. Con `--kill-switch`, el tráfico queda bloqueado desde el arranque hasta que
+conecta.
+
+`connect` y `down` lo paran hasta el siguiente arranque. `off` deja como estén el túnel y
+el kill switch actuales; `bdvpn down` los quita.
 
 ### Kill switch
 
@@ -82,8 +117,9 @@ Lo que sigue permitido fuera del túnel:
 - **Las direcciones de la API de Bitdefender**, sólo por el puerto 443, para poder
   reconectar.
 
-No sobrevive a un reinicio, y recargar el servicio `nftables` puede quitarlo. Después de
-cualquiera de los dos, repite `connect`.
+Por sí solo no sobrevive a un reinicio; eso lo resuelve
+[`autoconnect`](#conectar-al-arrancar). Recargar el servicio `nftables` puede quitarlo:
+repite `connect`.
 
 ## Cómo funciona el login
 
@@ -127,7 +163,7 @@ El código sirve una vez y da acceso a tu cuenta. Trátalo como una contraseña.
 ## Conviene saber
 
 - **`connect` manda por la VPN todo el tráfico de la máquina.** En un servidor remoto puede
-  dejarte sin acceso. La red local sigue accesible.
+  dejarte sin acceso: usa ahí `run`. La red local sigue accesible.
 - **El kill switch es opcional.** Sin él, si el túnel desaparece el tráfico sale con
   normalidad.
 - **IPv6** queda bloqueado mientras estás conectado, porque la VPN sólo lleva IPv4.
@@ -140,6 +176,9 @@ El código sirve una vez y da acceso a tu cuenta. Trátalo como una contraseña.
 
 Probado en Debian 12, Ubuntu 24.04 y Kali. En Fedora y Arch sólo se han probado la
 instalación y las consultas, no el túnel.
+
+Antes de abrir un issue lee [SECURITY.md](SECURITY.md): algunos ficheros y salidas de este
+programa dan acceso a tu cuenta.
 
 ## Antes de usarlo
 
