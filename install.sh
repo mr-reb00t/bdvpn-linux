@@ -22,8 +22,7 @@ main() {
 
     # sbin is often missing from a normal user's PATH.
     PATH="$PATH:/usr/sbin:/sbin"
-    if ! have python3 || ! have wg-quick || ! have ip || ! have sysctl ||
-        { ! have nft && ! have iptables; }; then
+    if ! have python3 || ! have wg-quick || ! have ip || ! have sysctl || ! have nft; then
         echo "Installing wireguard-tools and python3..."
         if have apt-get; then
             root apt-get update -qq

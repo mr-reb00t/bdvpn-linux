@@ -7,6 +7,7 @@ You need your own account, a Premium VPN subscription and a free device slot.
     bdvpn login              once: sign in and register this machine
     bdvpn list --country ES  locations
     bdvpn connect madrid     new WireGuard config, tunnel up
+    bdvpn connect madrid --kill-switch
     bdvpn status             tunnel and public IP
     bdvpn down               tunnel down
     bdvpn get madrid         only write the .conf
@@ -26,10 +27,11 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PROG = os.path.basename(sys.argv[0])
 USER_AGENT = f"bdvpn-linux/{VERSION}"
 
@@ -74,6 +76,7 @@ CONFIG_DIR = config_dir()
 SESSION = os.path.join(CONFIG_DIR, "session.json")
 TOKEN = os.path.join(CONFIG_DIR, "token.json")
 SERVERS = os.path.join(CONFIG_DIR, "servers.json")
+API_HOSTS = os.path.join(CONFIG_DIR, "api-hosts.json")
 
 
 def load_json(path):
@@ -386,6 +389,91 @@ def as_root(*cmd, **kw):
         raise Error(f"'{cmd[0]}' not found") from None
 
 
+# --- kill switch -----------------------------------------------------------
+
+KS_TABLE = "bdvpn_killswitch"
+KS_HINT = (f"The kill switch is still on, so nothing leaves this machine. "
+           f"Retry, or turn it off with:  {PROG} down")
+
+# The leading add+delete makes the replacement atomic: there is never a moment
+# without rules when changing location.
+KS_RULES = """
+table inet {table}
+delete table inet {table}
+table inet {table} {{
+    set api {{ type ipv4_addr; elements = {{ {api} }} }}
+    chain allowed {{
+        oifname {{ "lo", "{interface}" }} accept
+        ip daddr {endpoint} udp dport {port} accept
+        ip daddr @api tcp dport 443 accept
+        {dns}
+        ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 }} accept
+        ip6 daddr {{ fe80::/10, fc00::/7, ff00::/8 }} accept
+    }}
+    chain output {{
+        type filter hook output priority 0; policy drop;
+        jump allowed
+    }}
+    chain forward {{
+        type filter hook forward priority 0; policy drop;
+        jump allowed
+    }}
+}}
+"""
+
+
+def nft(rules):
+    if as_root("nft", "-f", "-", input=rules.encode()).returncode:
+        raise Error("cannot set the kill switch. Is nftables installed?")
+
+
+def kill_switch_on():
+    return as_root("nft", "list", "table", "inet", KS_TABLE,
+                   capture_output=True).returncode == 0
+
+
+def kill_switch_off():
+    nft(f"delete table inet {KS_TABLE}\n")
+
+
+def pin_api_hosts(active):
+    """Fix the API addresses, so they work while the kill switch blocks DNS."""
+    names = [urllib.parse.urlsplit(u).hostname for u in (NIMBUS, VPN_API)]
+    resolve = socket.getaddrinfo
+    known = load_json(API_HOSTS)
+    for name in names:
+        try:
+            found = {r[4][0] for r in resolve(name, 443, socket.AF_INET, socket.SOCK_STREAM)}
+        except OSError as e:
+            if not known.get(name):
+                raise Error(f"cannot resolve {name}: {e}") from None
+        else:
+            known[name] = sorted(found)
+    save_json(API_HOSTS, known)
+    addresses = sorted({ip for name in names for ip in known[name]})
+    if active:
+        nft(f"add element inet {KS_TABLE} api {{ {', '.join(addresses)} }}\n")
+
+    def pinned(host, port, *args, **kwargs):
+        if host in names:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))
+                    for ip in known[host]]
+        return resolve(host, port, *args, **kwargs)
+    socket.getaddrinfo = pinned
+    return addresses
+
+
+def set_kill_switch(interface, config, addresses, dns):
+    endpoint = re.search(r"^Endpoint = (\d+(?:\.\d+){3}):(\d+)$", config, re.M)
+    if not endpoint:
+        raise Error("unexpected endpoint, cannot set the kill switch")
+    nft(KS_RULES.format(
+        table=KS_TABLE, interface=interface, api=", ".join(addresses),
+        endpoint=endpoint[1], port=endpoint[2],
+        # With the VPN's DNS in use, a resolver in the LAN would be a leak.
+        dns="meta l4proto { tcp, udp } th dport { 53, 853 } drop" if dns else ""))
+
+
 def interface_name(name):
     if not re.fullmatch(r"[A-Za-z0-9_=+.-]{1,15}", name) or name in (".", ".."):
         raise argparse.ArgumentTypeError("up to 15 letters, digits or _=+.-")
@@ -475,6 +563,21 @@ def cmd_get(args):
 
 def cmd_connect(args):
     session()
+    was_on = kill_switch_on()
+    # Changing location must not turn it off silently.
+    kill_switch = args.kill_switch or was_on
+    addresses = pin_api_hosts(was_on) if kill_switch else []
+    try:
+        bring_up(args, kill_switch, addresses)
+    except Error as e:
+        if was_on:
+            raise Error(f"{e}\n{KS_HINT}") from None
+        if kill_switch and kill_switch_on():
+            kill_switch_off()
+        raise
+
+
+def bring_up(args, kill_switch, addresses):
     server = pick(args.location, args.refresh)
     name = args.interface
 
@@ -489,6 +592,8 @@ def cmd_connect(args):
         print("note: 'resolvconf' not found, keeping the system DNS. "
               "To use the VPN's DNS install openresolv", file=sys.stderr)
     config = wireguard_config(server, dns)
+    if kill_switch:
+        set_kill_switch(name, config, addresses, dns)
     path = f"{WG_DIR}/{name}.conf"
     # Through stdin: the private key never touches a command line or /tmp.
     if as_root("install", "-D", "-m600", "/dev/stdin", path, input=config.encode()).returncode:
@@ -500,7 +605,7 @@ def cmd_connect(args):
         out = as_root("wg", "show", name, "latest-handshakes",
                       capture_output=True, text=True).stdout.split()
         if out and out[-1] != "0":
-            print("connected")
+            print("connected" + (", kill switch on" if kill_switch else ""))
             return
         time.sleep(0.5)
     as_root("wg-quick", "down", name)
@@ -508,17 +613,26 @@ def cmd_connect(args):
 
 
 def cmd_down(args):
-    if as_root("wg-quick", "down", args.interface).returncode:
-        raise Error("wg-quick failed")
+    blocked = kill_switch_on()
+    # The tunnel may be gone already with the kill switch still blocking.
+    if os.path.exists(f"/sys/class/net/{args.interface}"):
+        if as_root("wg-quick", "down", args.interface).returncode:
+            raise Error("wg-quick failed")
+    elif not blocked:
+        raise Error("not connected")
+    if blocked:
+        kill_switch_off()
+        print("kill switch off")
 
 
 def cmd_status(args):
     as_root("wg", "show")
+    print(f"\nkill switch: {'on' if kill_switch_on() else 'off'}")
     try:
         ip = http("https://ipinfo.io/json")
-        print(f"\npublic IP: {ip.get('ip')}  {ip.get('city')}, {ip.get('country')} ({ip.get('org')})")
+        print(f"public IP: {ip.get('ip')}  {ip.get('city')}, {ip.get('country')} ({ip.get('org')})")
     except (OSError, ValueError) as e:
-        print(f"\ncannot check the public IP: {e}")
+        print(f"cannot check the public IP: {e}")
 
 
 SERVICE = """[Unit]
@@ -613,9 +727,11 @@ def main():
     c = sub.add_parser("connect", help="new config and tunnel up")
     c.add_argument("location", help="country, city, airport code or server name")
     c.add_argument("-i", "--interface", default="bdvpn", type=interface_name)
+    c.add_argument("-k", "--kill-switch", action="store_true",
+                   help="block all traffic outside the tunnel until 'down'")
     c.set_defaults(run=cmd_connect)
 
-    c = sub.add_parser("down", help="tunnel down")
+    c = sub.add_parser("down", help="tunnel and kill switch down")
     c.add_argument("-i", "--interface", default="bdvpn", type=interface_name)
     c.set_defaults(run=cmd_down)
 

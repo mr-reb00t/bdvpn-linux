@@ -55,14 +55,34 @@ change location, run it again.
 |---|---|
 | `login [--name NAME]` | sign in and register this machine |
 | `list [--country ES] [--search text]` | locations and load |
-| `connect <location>` | new configuration, tunnel up |
-| `down` | tunnel down |
-| `status` | tunnel and public IP |
+| `connect <location> [--kill-switch]` | new configuration, tunnel up |
+| `down` | tunnel and kill switch down |
+| `status` | tunnel, kill switch and public IP |
 | `get <location> [-o file]` | write the WireGuard `.conf` without connecting |
 | `account` | subscription and device slots |
 | `logout` | sign this machine out |
 | `keepalive` | mark the session as in use; the timer runs it daily |
 | `install`, `uninstall` | command and timer |
+
+### Kill switch
+
+```bash
+bdvpn connect madrid --kill-switch    # or -k
+```
+
+If the tunnel drops, nothing goes out with your real IP. It stays on when you change
+location and turns off only with `bdvpn down`. It needs `nftables`, which the installer
+adds. It also covers forwarded traffic, such as Docker containers.
+
+What is still allowed outside the tunnel:
+
+- **Your local network.** If the VPN's DNS is not in use (see [DNS](#good-to-know)) and
+  your resolver is in the local network, names are still resolved there even if the
+  tunnel drops.
+- **The addresses of Bitdefender's API**, port 443 only, so that it can reconnect.
+
+It does not survive a reboot, and reloading the `nftables` service can remove it. After
+either, run `connect` again.
 
 ## How signing in works
 
@@ -107,7 +127,8 @@ The code works once and gives access to your account. Treat it as a password.
 
 - **`connect` sends all the machine's traffic through the VPN.** On a remote server that
   can cut your access. The local network stays reachable.
-- **No kill switch.** If you bring the tunnel down, traffic goes out normally.
+- **The kill switch is optional.** Without it, traffic goes out normally if the tunnel is
+  removed.
 - **IPv6** is blocked while connected, because the VPN only carries IPv4.
 - **DNS:** the VPN's DNS is used if `resolvconf` exists (package `openresolv` on Debian).
   Otherwise your system DNS stays, and the client says so.

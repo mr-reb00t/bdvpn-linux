@@ -55,14 +55,35 @@ cambiar de ubicación, ejecútalo otra vez. Las ciudades van en inglés.
 |---|---|
 | `login [--name NOMBRE]` | login y alta de este equipo |
 | `list [--country ES] [--search texto]` | ubicaciones y carga |
-| `connect <ubicación>` | configuración nueva y túnel arriba |
-| `down` | baja el túnel |
-| `status` | túnel e IP pública |
+| `connect <ubicación> [--kill-switch]` | configuración nueva y túnel arriba |
+| `down` | baja el túnel y el kill switch |
+| `status` | túnel, kill switch e IP pública |
 | `get <ubicación> [-o fichero]` | escribe el `.conf` de WireGuard sin conectar |
 | `account` | suscripción y plazas |
 | `logout` | cierra la sesión de este equipo |
 | `keepalive` | marca la sesión como en uso; el temporizador lo lanza a diario |
 | `install`, `uninstall` | comando y temporizador |
+
+### Kill switch
+
+```bash
+bdvpn connect madrid --kill-switch    # o -k
+```
+
+Si el túnel se cae, nada sale con tu IP real. Se mantiene al cambiar de ubicación y sólo
+se quita con `bdvpn down`. Necesita `nftables`, que el instalador añade. También cubre el
+tráfico reenviado, como el de los contenedores de Docker.
+
+Lo que sigue permitido fuera del túnel:
+
+- **Tu red local.** Si no se usa el DNS de la VPN (ver [DNS](#conviene-saber)) y tu
+  servidor DNS está en la red local, los nombres se siguen resolviendo ahí aunque caiga el
+  túnel.
+- **Las direcciones de la API de Bitdefender**, sólo por el puerto 443, para poder
+  reconectar.
+
+No sobrevive a un reinicio, y recargar el servicio `nftables` puede quitarlo. Después de
+cualquiera de los dos, repite `connect`.
 
 ## Cómo funciona el login
 
@@ -107,7 +128,8 @@ El código sirve una vez y da acceso a tu cuenta. Trátalo como una contraseña.
 
 - **`connect` manda por la VPN todo el tráfico de la máquina.** En un servidor remoto puede
   dejarte sin acceso. La red local sigue accesible.
-- **No hay kill switch.** Si bajas el túnel, el tráfico sale con normalidad.
+- **El kill switch es opcional.** Sin él, si el túnel desaparece el tráfico sale con
+  normalidad.
 - **IPv6** queda bloqueado mientras estás conectado, porque la VPN sólo lleva IPv4.
 - **DNS:** se usa el de la VPN si existe `resolvconf` (paquete `openresolv` en Debian). Si
   no, se mantiene el del sistema y el cliente lo avisa.
