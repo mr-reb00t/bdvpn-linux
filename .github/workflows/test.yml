@@ -11,10 +11,14 @@ permissions:
 
 jobs:
   unit:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python: ["3.8", "3.13"]
+        include:
+          # Newer images no longer offer Python 3.8.
+          - { python: "3.8", os: ubuntu-22.04 }
+          - { python: "3.13", os: ubuntu-latest }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -45,4 +49,4 @@ jobs:
             bdvpn --version
             bdvpn connect madrid 2>&1 | grep "not registered"
             bdvpn uninstall
-            ! command -v bdvpn'
+            test ! -e /usr/local/bin/bdvpn'
