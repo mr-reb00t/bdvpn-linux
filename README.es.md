@@ -1,0 +1,150 @@
+# bdvpn-linux
+
+[English](README.md) · **Español**
+
+Cliente no oficial para Linux de Bitdefender Premium VPN. Bitdefender no tiene cliente
+para Linux. Este entra con **tu propia cuenta**, registra tu equipo como un dispositivo
+más y se conecta por WireGuard.
+
+> **Sin relación con Bitdefender, que no lo respalda ni le da soporte.** "Bitdefender" es
+> una marca de su propietario y aquí sólo indica con qué funciona.
+> [Léelo antes de usarlo](#antes-de-usarlo).
+
+## Qué necesitas
+
+- Una cuenta de Bitdefender con suscripción **Premium VPN**, suelta o en un paquete. Sólo
+  se ha probado con ella, no con el plan gratuito.
+- **Una plaza de dispositivo libre.** Tu Linux cuenta como un equipo más. Si están todas
+  ocupadas, borra uno en [central.bitdefender.com/devices](https://central.bitdefender.com/devices).
+- Linux con Python 3.8+ y `wireguard-tools`. El instalador los añade.
+- Chromium, Chrome, Brave o Edge para el login. Puede estar
+  [en otro ordenador](#servidor-sin-pantalla).
+
+## Instalación
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mr-reb00t/bdvpn-linux/main/install.sh | sh
+```
+
+Instala los paquetes que falten, `/usr/local/bin/bdvpn` y un temporizador diario de
+systemd. Para eso usa `sudo`. Si prefieres leerlo antes:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/mr-reb00t/bdvpn-linux/main/install.sh
+less install.sh
+sh install.sh
+```
+
+El cliente es un único fichero de Python sin dependencias de pip: también puedes
+descargar `bdvpn.py` y ejecutarlo tal cual.
+
+## Uso
+
+```bash
+bdvpn login               # una vez
+bdvpn list --country ES   # ubicaciones
+bdvpn connect madrid      # también: ES, mad, o el nombre exacto de un servidor
+bdvpn status
+bdvpn down
+```
+
+`connect` elige el servidor menos cargado y siempre pide una configuración nueva. Para
+cambiar de ubicación, ejecútalo otra vez. Las ciudades van en inglés.
+
+| Orden | Qué hace |
+|---|---|
+| `login [--name NOMBRE]` | login y alta de este equipo |
+| `list [--country ES] [--search texto]` | ubicaciones y carga |
+| `connect <ubicación>` | configuración nueva y túnel arriba |
+| `down` | baja el túnel |
+| `status` | túnel e IP pública |
+| `get <ubicación> [-o fichero]` | escribe el `.conf` de WireGuard sin conectar |
+| `account` | suscripción y plazas |
+| `logout` | cierra la sesión de este equipo |
+| `keepalive` | marca la sesión como en uso; el temporizador lo lanza a diario |
+| `install`, `uninstall` | comando y temporizador |
+
+## Cómo funciona el login
+
+1. `bdvpn login` abre **la página de login de Bitdefender** en una ventana temporal del
+   navegador. La contraseña y el 2FA se escriben ahí. Este programa no los ve.
+2. La página devuelve un código de un solo uso, y el cliente lo cambia por una sesión.
+3. El cliente registra tu equipo con su nombre, modelo, arquitectura y dirección MAC, como
+   hacen las apps oficiales. El servidor le asigna un **device ID** y ocupa una plaza.
+4. A partir de ahí genera configuraciones WireGuard sin volver a preguntarte.
+
+El login se hace una vez. Si la sesión caduca, el cliente te lo dice: repite
+`bdvpn login`. Conserva el device ID, así que no gasta otra plaza. No se sabe cuánto dura
+una sesión.
+
+### Device ID y plazas
+
+- Cada equipo tiene su propio device ID. Haz `login` en cada uno; no copies la sesión de
+  uno a otro.
+- Un túnel por equipo registrado: una configuración nueva, con `connect` o con `get`,
+  sustituye a la anterior.
+- `logout` cierra la sesión pero **no libera la plaza**. Para liberarla, borra el equipo en
+  Central.
+- `no free device slots` significa que antes tienes que borrar allí algún equipo.
+
+### Servidor sin pantalla
+
+En un ordenador con navegador (Linux o Windows):
+
+```bash
+python3 bdvpn.py login --print-code
+```
+
+En el servidor, pega el código cuando lo pida:
+
+```bash
+bdvpn login --code -
+```
+
+El código sirve una vez y da acceso a tu cuenta. Trátalo como una contraseña.
+
+## Conviene saber
+
+- **`connect` manda por la VPN todo el tráfico de la máquina.** En un servidor remoto puede
+  dejarte sin acceso. La red local sigue accesible.
+- **No hay kill switch.** Si bajas el túnel, el tráfico sale con normalidad.
+- **IPv6** queda bloqueado mientras estás conectado, porque la VPN sólo lleva IPv4.
+- **DNS:** se usa el de la VPN si existe `resolvconf` (paquete `openresolv` en Debian). Si
+  no, se mantiene el del sistema y el cliente lo avisa.
+- **Docker:** `connect` necesita un contenedor privilegiado.
+- **Tu sesión** está en `~/.config/bdvpn/` y sólo la puedes leer tú. Da acceso a tu cuenta
+  de Bitdefender, no sólo a la VPN.
+- `status` consulta tu IP pública en `ipinfo.io`.
+
+Probado en Debian 12, Ubuntu 24.04 y Kali. En Fedora y Arch sólo se han probado la
+instalación y las consultas, no el túnel.
+
+## Antes de usarlo
+
+- Depende de servicios que Bitdefender no documenta. Puede cambiarlos o bloquearlo cuando
+  quiera.
+- [Las condiciones de Bitdefender](https://www.bitdefender.com/en-us/site/view/subscription-agreement-and-terms-of-services-for-home-user-solutions)
+  limitan el servicio a uso personal y no comercial, y restringen la ingeniería inversa y
+  la integración en otro software salvo lo que permita la ley. **Usar un cliente no
+  oficial puede incumplirlas y costarte la suspensión de la cuenta.** Tú decides.
+- No evita el pago, el límite de dispositivos ni los controles de acceso, y no se
+  aceptarán cambios para hacerlo.
+- No pidas soporte a Bitdefender por este cliente.
+
+Si representas a Bitdefender y tienes alguna objeción, abre un issue.
+
+## Desinstalar
+
+```bash
+bdvpn down
+bdvpn logout
+bdvpn uninstall
+rm -r ~/.config/bdvpn
+sudo rm -f /etc/wireguard/bdvpn.conf
+```
+
+Después borra el equipo en Central para liberar la plaza.
+
+## Licencia
+
+[MIT](LICENSE). Cubre sólo este código, no los servicios ni las marcas de Bitdefender.
